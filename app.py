@@ -14,6 +14,7 @@ from gemini_engine import analyze_email, is_mock_mode, set_mock_mode
 from policy import map_score_to_label, merge_heuristic_and_ai_scores
 from crypto_simple import load_encrypted
 from signing import verify_analysis, sign_analysis
+from storage import insert_analysis, load_analyses, count_analyses, mark_signature_as_valid
 
 # Page configuration
 st.set_page_config(
@@ -296,6 +297,10 @@ if 'secrets' not in st.session_state:
     st.session_state.secrets = None
 if 'secrets_loaded' not in st.session_state:
     st.session_state.secrets_loaded = False
+if 'app_start_time' not in st.session_state:
+    st.session_state.app_start_time = datetime.now()
+if 'mongo_enabled' not in st.session_state:
+    st.session_state.mongo_enabled = False
 
 def initialize_gmail_client():
     """
@@ -419,6 +424,9 @@ def fetch_and_scan_emails(max_results=30, is_auto_refresh=False):
                 }
                 
                 scanned_emails.append(email_data)
+                
+                # Save to MongoDB (M4) - non-blocking
+                save_analysis_to_mongo(email_data)
         
         # Clear progress indicators
         progress_bar.empty()
@@ -505,6 +513,81 @@ def generate_analysis_json(email_data):
         },
         "timestamp": ai_analysis.get('processed_at', datetime.now().isoformat())
     }
+
+def save_analysis_to_mongo(email_data):
+    """
+    Save signed analysis to MongoDB (M4 integration)
+    
+    Args:
+        email_data: Complete email data dict with AI analysis
+        
+    Returns:
+        bool: True if saved successfully, False otherwise
+    """
+    # Check if secrets are loaded
+    if not st.session_state.secrets_loaded or not st.session_state.secrets:
+        return False
+    
+    try:
+        # Get MongoDB URI and signing secret from decrypted secrets
+        mongo_uri = st.session_state.secrets.get('MONGO_URI')
+        signing_secret = st.session_state.secrets.get('SIGNING_SECRET')
+        
+        if not mongo_uri or not signing_secret:
+            return False
+        
+        # Convert signing secret to bytes if needed
+        if isinstance(signing_secret, str):
+            signing_secret = signing_secret.encode('utf-8')
+        
+        # Prepare analysis document
+        current_time = datetime.now()
+        analysis_doc = {
+            'gmail_id': email_data.get('id'),
+            'sender': email_data.get('sender'),
+            'subject': email_data.get('subject'),
+            'date': email_data.get('date'),
+            'risk_score': email_data.get('final_risk_score', 0),
+            'risk_label': email_data.get('policy', {}).get('category', 'UNKNOWN'),
+            'ai_risk_score': email_data.get('ai_analysis', {}).get('risk_score', 0),
+            'heuristic_risk_score': email_data.get('heuristics', {}).get('risk_score', 0) * 10,
+            'intents': email_data.get('ai_analysis', {}).get('intents', []),
+            'indicators': email_data.get('heuristics', {}).get('indicators', []),
+            'ai_summary': email_data.get('ai_analysis', {}).get('safe_summary', ''),
+            'recommendations': email_data.get('ai_analysis', {}).get('recommendations', []),
+            'processed_at': current_time.isoformat(),  # Convert to ISO string for JSON serialization
+            'mock_mode': email_data.get('ai_analysis', {}).get('mock_mode', False)
+        }
+        
+        # Sign the analysis
+        from signing import sign
+        signature = sign(analysis_doc, signing_secret)
+        analysis_doc['signature'] = signature
+        
+        # Convert processed_at back to datetime for MongoDB
+        analysis_doc['processed_at'] = current_time
+        
+        # Insert into MongoDB
+        success = insert_analysis(
+            analysis_doc,
+            st.session_state.app_start_time,
+            mongo_uri,
+            signing_secret
+        )
+        
+        if success:
+            print(f"✅ Saved to MongoDB: {email_data.get('subject')[:50]}")
+        else:
+            print(f"⚠️ MongoDB save failed for: {email_data.get('subject')[:50]}")
+        
+        return success
+        
+    except Exception as e:
+        # Log error but don't disrupt main flow
+        print(f"❌ MongoDB save error: {str(e)}")
+        import traceback
+        traceback.print_exc()
+        return False
 
 def extract_sender_name(from_field):
     """
@@ -1137,11 +1220,12 @@ def render_email_detail():
                 
                 # Sign the analysis if secrets are loaded
                 if st.session_state.secrets_loaded and st.session_state.secrets:
-                    if 'signing_secret' in st.session_state.secrets:
+                    if 'SIGNING_SECRET' in st.session_state.secrets:
                         try:
-                            # Get signing secret and convert from hex to bytes
-                            signing_secret_hex = st.session_state.secrets['signing_secret']
-                            signing_secret = bytes.fromhex(signing_secret_hex)
+                            # Get signing secret (already a string, convert to bytes)
+                            signing_secret = st.session_state.secrets['SIGNING_SECRET']
+                            if isinstance(signing_secret, str):
+                                signing_secret = signing_secret.encode('utf-8')
                             
                             # Sign the analysis record
                             analysis_json = sign_analysis(analysis_json, signing_secret)
@@ -1184,7 +1268,7 @@ def render_security_tab():
             # Show which secrets are loaded (without revealing values)
             with st.expander("📋 Loaded Secrets"):
                 for key in st.session_state.secrets.keys():
-                    if key == 'signing_secret':
+                    if key == 'SIGNING_SECRET':
                         st.markdown(f"- 🔑 **{key}** (auto-generated, 256-bit)")
                     else:
                         st.markdown(f"- ✓ **{key}**")
@@ -1266,7 +1350,7 @@ def render_security_tab():
         st.warning("⚠️ Load secrets first to enable signature verification")
     else:
         # Check if signing secret is available
-        if 'signing_secret' not in st.session_state.secrets:
+        if 'SIGNING_SECRET' not in st.session_state.secrets:
             st.error("❌ Signing secret not found in loaded secrets")
         else:
             st.success("✅ Signing secret available")
@@ -1309,9 +1393,10 @@ def render_security_tab():
                             if 'signature' not in analysis_record:
                                 st.error("❌ No signature field found in JSON")
                             else:
-                                # Get signing secret (convert hex to bytes)
-                                signing_secret_hex = st.session_state.secrets['signing_secret']
-                                signing_secret = bytes.fromhex(signing_secret_hex)
+                                # Get signing secret (convert to bytes if string)
+                                signing_secret = st.session_state.secrets['SIGNING_SECRET']
+                                if isinstance(signing_secret, str):
+                                    signing_secret = signing_secret.encode('utf-8')
                                 
                                 # Verify signature
                                 is_valid = verify_analysis(analysis_record, signing_secret)
@@ -1325,6 +1410,22 @@ def render_security_tab():
                                     - Data has not been tampered with
                                     - Record integrity confirmed
                                     """)
+                                    
+                                    # Update MongoDB to mark as manually verified
+                                    if 'email_id' in analysis_record or 'gmail_id' in analysis_record:
+                                        email_id = analysis_record.get('email_id') or analysis_record.get('gmail_id')
+                                        mongo_uri = st.session_state.secrets.get('MONGO_URI')
+                                        
+                                        if email_id and mongo_uri:
+                                            try:
+                                                updated = mark_signature_as_valid(email_id, mongo_uri)
+                                                if updated:
+                                                    st.success("✅ **Record Updated in Database**")
+                                                    st.info("This email will now show as verified in the History tab")
+                                                else:
+                                                    st.info("ℹ️ Could not find this email in database (it may not be stored yet)")
+                                            except Exception as e:
+                                                st.warning(f"⚠️ Could not update database: {str(e)}")
                                     
                                     # Show record details
                                     with st.expander("📋 Record Details"):
@@ -1376,6 +1477,207 @@ def render_security_tab():
     **💡 Hybrid Mode**: You can load secrets at runtime without restarting the app.
     This allows you to switch between different secret configurations on the fly.
     """)
+
+def render_history_tab():
+    """
+    Render the History tab for viewing stored analyses from MongoDB (M4)
+    """
+    st.markdown("## 📚 Analysis History")
+    st.caption("Securely stored email analyses with signature verification")
+    st.markdown("---")
+    
+    # Check if MongoDB is enabled
+    if not st.session_state.secrets_loaded or not st.session_state.secrets:
+        st.warning("⚠️ **Secrets Not Loaded**")
+        st.info("Load secrets in the Security tab to enable MongoDB history access")
+        return
+    
+    # Check for MongoDB URI
+    mongo_uri = st.session_state.secrets.get('MONGO_URI')
+    signing_secret = st.session_state.secrets.get('SIGNING_SECRET')
+    
+    if not mongo_uri:
+        st.error("❌ **MONGO_URI not found in secrets**")
+        st.info("Add MONGO_URI to your secrets.enc file to enable MongoDB integration")
+        return
+    
+    if not signing_secret:
+        st.error("❌ **SIGNING_SECRET not found in secrets**")
+        st.info("Add SIGNING_SECRET to your secrets.enc file to enable signature verification")
+        return
+    
+    # Convert signing secret to bytes if needed
+    if isinstance(signing_secret, str):
+        signing_secret = signing_secret.encode('utf-8')
+    
+    # Enable MongoDB
+    st.session_state.mongo_enabled = True
+    
+    # Filter controls
+    col1, col2, col3 = st.columns([2, 2, 1])
+    
+    with col1:
+        risk_filter = st.selectbox(
+            "Filter by Risk Level",
+            ["All", "HIGH_RISK", "REVIEW", "SAFE"],
+            key="history_risk_filter"
+        )
+    
+    with col2:
+        st.write("")  # Spacing
+    
+    with col3:
+        if st.button("🔄 Refresh", use_container_width=True):
+            st.rerun()
+    
+    st.markdown("---")
+    
+    # Load analyses from MongoDB
+    try:
+        with st.spinner("📥 Loading analyses from MongoDB..."):
+            # Build filter
+            filter_by = None
+            if risk_filter != "All":
+                filter_by = {"risk_label": risk_filter}
+            
+            # Load analyses
+            analyses = load_analyses(
+                mongo_uri=mongo_uri,
+                signing_secret=signing_secret,
+                filter_by=filter_by,
+                limit=100  # Limit to 100 most recent
+            )
+            
+            # Count total
+            total_count = count_analyses(mongo_uri, filter_by)
+            
+            if not analyses:
+                st.info("📭 No analyses found in history")
+                st.caption("Analyses will appear here after you scan emails with MongoDB enabled")
+                return
+            
+            # Display summary
+            valid_sigs = sum(1 for a in analyses if a.get('signature_valid', False))
+            invalid_sigs = len(analyses) - valid_sigs
+            
+            col_s1, col_s2, col_s3, col_s4 = st.columns(4)
+            
+            with col_s1:
+                st.metric("Total Analyses", total_count)
+            with col_s2:
+                st.metric("Shown", len(analyses))
+            with col_s3:
+                st.metric("✅ Valid Signatures", valid_sigs)
+            with col_s4:
+                if invalid_sigs > 0:
+                    st.metric("⚠️ Invalid Signatures", invalid_sigs)
+                else:
+                    st.metric("Invalid Signatures", 0)
+            
+            st.markdown("---")
+            
+            # Display analyses in a table-like format
+            for idx, analysis in enumerate(analyses):
+                # Get fields
+                gmail_id = analysis.get('gmail_id', 'Unknown')
+                sender = analysis.get('sender', 'Unknown')
+                subject = analysis.get('subject', 'No Subject')
+                risk_label = analysis.get('risk_label', 'UNKNOWN')
+                risk_score = analysis.get('risk_score', 0)
+                processed_at = analysis.get('processed_at')
+                signature_valid = analysis.get('signature_valid', False)
+                manually_verified = analysis.get('signature_manually_verified', False)
+                mock_mode = analysis.get('mock_mode', False)
+                
+                # Format timestamp
+                if isinstance(processed_at, datetime):
+                    time_str = processed_at.strftime("%Y-%m-%d %H:%M:%S")
+                else:
+                    time_str = str(processed_at)
+                
+                # Determine display color based on risk
+                if risk_label == "HIGH_RISK":
+                    risk_emoji = "🔴"
+                    risk_color = "#d73a4a"
+                elif risk_label == "REVIEW":
+                    risk_emoji = "🟡"
+                    risk_color = "#fb8500"
+                else:
+                    risk_emoji = "🟢"
+                    risk_color = "#1a7f37"
+                
+                # Signature status
+                if signature_valid:
+                    if manually_verified:
+                        sig_badge = "✅ Manually Verified"
+                        sig_color = "#1a7f37"
+                    else:
+                        sig_badge = "✅ Verified"
+                        sig_color = "#1a7f37"
+                else:
+                    sig_badge = "⚠️ Invalid"
+                    sig_color = "#d73a4a"
+                
+                # Create expandable card
+                with st.expander(
+                    f"{risk_emoji} **{subject[:60]}{'...' if len(subject) > 60 else ''}** | From: {sender} | {time_str}",
+                    expanded=False
+                ):
+                    # Two columns for layout
+                    detail_col1, detail_col2 = st.columns([2, 1])
+                    
+                    with detail_col1:
+                        st.markdown(f"**📧 Subject:** {subject}")
+                        st.markdown(f"**👤 From:** {sender}")
+                        st.markdown(f"**🆔 Gmail ID:** `{gmail_id[:20]}...`")
+                        st.markdown(f"**📅 Processed:** {time_str}")
+                        
+                        if mock_mode:
+                            st.caption("🤖 Analyzed in Mock Mode")
+                    
+                    with detail_col2:
+                        st.markdown(f"**Risk Level:** <span style='color:{risk_color}'>{risk_emoji} {risk_label}</span>", unsafe_allow_html=True)
+                        st.markdown(f"**Risk Score:** {risk_score:.1f}/100")
+                        st.markdown(f"**Signature:** <span style='color:{sig_color}'>{sig_badge}</span>", unsafe_allow_html=True)
+                    
+                    # Show AI insights if available
+                    if analysis.get('ai_summary'):
+                        st.markdown("---")
+                        st.markdown("**🤖 AI Summary:**")
+                        st.info(analysis.get('ai_summary'))
+                    
+                    # Show recommendations
+                    if analysis.get('recommendations'):
+                        st.markdown("**💡 Recommendations:**")
+                        for rec in analysis.get('recommendations', []):
+                            st.markdown(f"- {rec}")
+                    
+                    # Show intents if available
+                    if analysis.get('intents'):
+                        st.markdown(f"**🎯 Detected Intents:** {', '.join(analysis.get('intents', []))}")
+                    
+                    # Show manual verification info
+                    if manually_verified:
+                        verified_at = analysis.get('signature_verified_at')
+                        if verified_at:
+                            if isinstance(verified_at, datetime):
+                                verified_time = verified_at.strftime("%Y-%m-%d %H:%M:%S")
+                            else:
+                                verified_time = str(verified_at)
+                            st.success(f"✅ **Manually verified on:** {verified_time}")
+                    
+                    # Warning for invalid signature
+                    if not signature_valid:
+                        st.warning("⚠️ **Warning:** This analysis has an invalid signature. Data may have been tampered with.")
+                        st.info("💡 **Tip:** Export this email's JSON file and verify it in the Security tab to mark it as valid.")
+                
+            # Pagination info
+            if total_count > len(analyses):
+                st.caption(f"Showing {len(analyses)} of {total_count} total analyses (most recent)")
+    
+    except Exception as e:
+        st.error(f"❌ Error loading history: {str(e)}")
+        st.caption("Check your MongoDB connection and credentials")
 
 # Main App Layout
 def main():
@@ -1497,7 +1799,7 @@ def main():
             """)
     
     # Main content with tabs
-    tab1, tab2 = st.tabs(["📧 Email Analysis", "🔐 Security"])
+    tab1, tab2, tab3 = st.tabs(["📧 Email Analysis", "� History", "�🔐 Security"])
     
     with tab1:
         # Email Analysis Tab
@@ -1510,6 +1812,10 @@ def main():
             render_email_detail()
     
     with tab2:
+        # History Tab (M4)
+        render_history_tab()
+    
+    with tab3:
         # Security Tab
         render_security_tab()
     

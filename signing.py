@@ -13,7 +13,7 @@ from typing import Dict, Any
 
 def _serialize_for_signing(record: Dict[str, Any]) -> bytes:
     """
-    Serialize a record for signing, excluding the signature field.
+    Serialize a record for signing, excluding the signature field and MongoDB _id.
     
     Args:
         record: Dictionary to serialize
@@ -21,8 +21,8 @@ def _serialize_for_signing(record: Dict[str, Any]) -> bytes:
     Returns:
         Canonical JSON bytes for signing
     """
-    # Create a copy without the signature field
-    record_copy = {k: v for k, v in record.items() if k != 'signature'}
+    # Create a copy without the signature field and MongoDB _id
+    record_copy = {k: v for k, v in record.items() if k not in ('signature', '_id')}
     
     # Sort keys for canonical representation
     canonical_json = json.dumps(record_copy, sort_keys=True, separators=(',', ':'))

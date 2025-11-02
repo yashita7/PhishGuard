@@ -73,26 +73,26 @@ def prompt_secrets() -> Dict[str, Any]:
     # Gemini API Key
     gemini_key = getpass.getpass("Gemini API Key: ").strip()
     if gemini_key:
-        secrets_data['gemini_api_key'] = gemini_key
+        secrets_data['GEMINI_API_KEY'] = gemini_key
     
     # MongoDB URI
     mongo_uri = getpass.getpass("MongoDB URI (optional): ").strip()
     if mongo_uri:
-        secrets_data['mongo_uri'] = mongo_uri
+        secrets_data['MONGO_URI'] = mongo_uri
     
     # Twilio SID
     twilio_sid = getpass.getpass("Twilio Account SID (optional): ").strip()
     if twilio_sid:
-        secrets_data['twilio_sid'] = twilio_sid
+        secrets_data['TWILIO_SID'] = twilio_sid
     
     # Twilio Auth Token
     twilio_token = getpass.getpass("Twilio Auth Token (optional): ").strip()
     if twilio_token:
-        secrets_data['twilio_token'] = twilio_token
+        secrets_data['TWILIO_TOKEN'] = twilio_token
     
     # Generate signing secret automatically
     print("\n🔑 Generating signing secret...")
-    secrets_data['signing_secret'] = generate_signing_secret()
+    secrets_data['SIGNING_SECRET'] = generate_signing_secret()
     print("✅ Signing secret generated (256-bit)")
     
     return secrets_data
@@ -139,7 +139,7 @@ def main():
         
         secret_keys = list(secrets_data.keys())
         for key in secret_keys:
-            if key == 'signing_secret':
+            if key == 'SIGNING_SECRET':
                 print(f"  ✓ {key} (auto-generated)")
             else:
                 print(f"  ✓ {key}")
@@ -154,7 +154,7 @@ def main():
         print("\n1️⃣  In Python code:")
         print("   from crypto_simple import load_encrypted")
         print(f"   secrets = load_encrypted('{output_file}', passphrase)")
-        print("   api_key = secrets['gemini_api_key']")
+        print("   api_key = secrets['GEMINI_API_KEY']")
         
         print("\n2️⃣  In Streamlit app:")
         print("   - Go to the '🔐 Security' tab")
