@@ -12,6 +12,8 @@ from gmail_client import GmailClient
 from parser_heuristics import EmailParser, PhishingHeuristics
 from gemini_engine import analyze_email, is_mock_mode, set_mock_mode
 from policy import map_score_to_label, merge_heuristic_and_ai_scores
+from crypto_simple import load_encrypted
+from signing import verify_analysis, sign_analysis
 
 # Page configuration
 st.set_page_config(
@@ -290,6 +292,10 @@ if 'refresh_interval' not in st.session_state:
     st.session_state.refresh_interval = 30
 if 'last_fetch_count' not in st.session_state:
     st.session_state.last_fetch_count = 30
+if 'secrets' not in st.session_state:
+    st.session_state.secrets = None
+if 'secrets_loaded' not in st.session_state:
+    st.session_state.secrets_loaded = False
 
 def initialize_gmail_client():
     """
@@ -1128,6 +1134,25 @@ def render_email_detail():
             if st.button("📥 Export JSON", key="export_json"):
                 import json
                 analysis_json = generate_analysis_json(selected)
+                
+                # Sign the analysis if secrets are loaded
+                if st.session_state.secrets_loaded and st.session_state.secrets:
+                    if 'signing_secret' in st.session_state.secrets:
+                        try:
+                            # Get signing secret and convert from hex to bytes
+                            signing_secret_hex = st.session_state.secrets['signing_secret']
+                            signing_secret = bytes.fromhex(signing_secret_hex)
+                            
+                            # Sign the analysis record
+                            analysis_json = sign_analysis(analysis_json, signing_secret)
+                            st.success("✅ Analysis signed with digital signature")
+                        except Exception as e:
+                            st.warning(f"⚠️ Could not sign analysis: {str(e)}")
+                    else:
+                        st.info("ℹ️ Signing secret not available - exporting unsigned")
+                else:
+                    st.info("ℹ️ Secrets not loaded - exporting unsigned (load secrets in Security tab to enable signing)")
+                
                 json_str = json.dumps(analysis_json, indent=2)
                 st.download_button(
                     label="Download JSON",
@@ -1136,6 +1161,221 @@ def render_email_detail():
                     mime="application/json",
                     key="download_json"
                 )
+
+def render_security_tab():
+    """
+    Render the Security tab for secrets management and signature verification
+    """
+    st.markdown("## 🔐 Security Management")
+    st.caption("Manage encrypted secrets and verify analysis signatures")
+    st.markdown("---")
+    
+    # Secrets Management Section
+    st.markdown("### 🔑 Secrets Management")
+    
+    # Display secrets status
+    col1, col2 = st.columns([2, 1])
+    
+    with col1:
+        if st.session_state.secrets_loaded and st.session_state.secrets:
+            st.success("✅ **Secrets Loaded**")
+            st.caption("Secrets are available in session state")
+            
+            # Show which secrets are loaded (without revealing values)
+            with st.expander("📋 Loaded Secrets"):
+                for key in st.session_state.secrets.keys():
+                    if key == 'signing_secret':
+                        st.markdown(f"- 🔑 **{key}** (auto-generated, 256-bit)")
+                    else:
+                        st.markdown(f"- ✓ **{key}**")
+        else:
+            st.warning("⚠️ **Secrets Not Loaded**")
+            st.caption("Load secrets to enable signing and verification")
+    
+    with col2:
+        # Reload/Unload button
+        if st.session_state.secrets_loaded:
+            if st.button("🔄 Reload Secrets", use_container_width=True):
+                st.session_state.secrets = None
+                st.session_state.secrets_loaded = False
+                st.rerun()
+        else:
+            st.info("💡 Load secrets below")
+    
+    st.markdown("---")
+    
+    # Load Secrets Section
+    if not st.session_state.secrets_loaded:
+        st.markdown("#### 🔓 Load Encrypted Secrets")
+        st.caption("Enter your master passphrase to decrypt secrets.enc")
+        
+        # Check if secrets.enc exists
+        import os
+        secrets_file = "secrets.enc"
+        
+        if not os.path.exists(secrets_file):
+            st.error(f"❌ **{secrets_file} not found**")
+            st.info("📝 Run `python encrypt_secrets.py` to create encrypted secrets file")
+            st.code("python encrypt_secrets.py", language="bash")
+        else:
+            st.success(f"✅ Found {secrets_file}")
+            
+            # Passphrase input
+            passphrase = st.text_input(
+                "Master Passphrase",
+                type="password",
+                key="load_passphrase",
+                help="Enter the passphrase you used when creating secrets.enc"
+            )
+            
+            col_load1, col_load2, col_load3 = st.columns([1, 1, 2])
+            
+            with col_load1:
+                if st.button("🔓 Load Secrets", use_container_width=True, disabled=not passphrase):
+                    try:
+                        with st.spinner("🔓 Decrypting secrets..."):
+                            secrets_data = load_encrypted(secrets_file, passphrase)
+                            st.session_state.secrets = secrets_data
+                            st.session_state.secrets_loaded = True
+                            st.success("✅ Secrets loaded successfully!")
+                            time.sleep(0.5)
+                            st.rerun()
+                    except ValueError as e:
+                        st.error(f"❌ Decryption failed: {str(e)}")
+                        st.info("💡 Check your passphrase and try again")
+                    except Exception as e:
+                        st.error(f"❌ Error loading secrets: {str(e)}")
+            
+            with col_load2:
+                if st.button("ℹ️ Help", use_container_width=True):
+                    st.info("""
+                    **How to create secrets.enc:**
+                    1. Run: `python encrypt_secrets.py`
+                    2. Enter a strong passphrase
+                    3. Provide your API keys
+                    4. File will be saved as secrets.enc
+                    """)
+    
+    st.markdown("---")
+    
+    # Signature Verification Section
+    st.markdown("### ✍️ Signature Verification")
+    st.caption("Verify the integrity and authenticity of analysis records")
+    
+    if not st.session_state.secrets_loaded:
+        st.warning("⚠️ Load secrets first to enable signature verification")
+    else:
+        # Check if signing secret is available
+        if 'signing_secret' not in st.session_state.secrets:
+            st.error("❌ Signing secret not found in loaded secrets")
+        else:
+            st.success("✅ Signing secret available")
+            
+            # Verification method selection
+            verify_method = st.radio(
+                "Verification Method",
+                ["Paste JSON", "Upload File"],
+                horizontal=True
+            )
+            
+            analysis_json_str = None
+            
+            if verify_method == "Paste JSON":
+                analysis_json_str = st.text_area(
+                    "Paste Analysis JSON",
+                    height=200,
+                    placeholder='{"email_id": "...", "signature": "...", ...}',
+                    help="Paste the complete analysis JSON including the signature field"
+                )
+            else:
+                uploaded_file = st.file_uploader(
+                    "Upload Analysis JSON",
+                    type=['json'],
+                    help="Upload a JSON file containing the signed analysis"
+                )
+                if uploaded_file:
+                    analysis_json_str = uploaded_file.read().decode('utf-8')
+            
+            # Verify button
+            if analysis_json_str:
+                col_verify1, col_verify2, col_verify3 = st.columns([1, 1, 2])
+                
+                with col_verify1:
+                    if st.button("🔍 Verify Signature", use_container_width=True):
+                        try:
+                            import json
+                            analysis_record = json.loads(analysis_json_str)
+                            
+                            if 'signature' not in analysis_record:
+                                st.error("❌ No signature field found in JSON")
+                            else:
+                                # Get signing secret (convert hex to bytes)
+                                signing_secret_hex = st.session_state.secrets['signing_secret']
+                                signing_secret = bytes.fromhex(signing_secret_hex)
+                                
+                                # Verify signature
+                                is_valid = verify_analysis(analysis_record, signing_secret)
+                                
+                                if is_valid:
+                                    st.success("✅ **Signature Valid**")
+                                    st.balloons()
+                                    st.markdown("""
+                                    **Verification Successful**
+                                    - Signature is authentic
+                                    - Data has not been tampered with
+                                    - Record integrity confirmed
+                                    """)
+                                    
+                                    # Show record details
+                                    with st.expander("📋 Record Details"):
+                                        st.json(analysis_record)
+                                else:
+                                    st.error("❌ **Signature Invalid**")
+                                    st.markdown("""
+                                    **Verification Failed**
+                                    - Signature does not match
+                                    - Data may have been modified
+                                    - Or signed with different secret
+                                    """)
+                        
+                        except json.JSONDecodeError:
+                            st.error("❌ Invalid JSON format")
+                        except Exception as e:
+                            st.error(f"❌ Verification error: {str(e)}")
+                
+                with col_verify2:
+                    if st.button("🗑️ Clear", use_container_width=True):
+                        st.rerun()
+    
+    st.markdown("---")
+    
+    # Security Information
+    with st.expander("ℹ️ Security Features"):
+        st.markdown("""
+        ### 🔐 Encryption
+        - **Algorithm**: AES-256-GCM
+        - **Key Derivation**: scrypt (N=16384, r=8, p=1)
+        - **Format**: salt(16) + nonce(12) + ciphertext+tag
+        
+        ### ✍️ Digital Signatures
+        - **Algorithm**: HMAC-SHA256
+        - **Output**: Base64-encoded signature
+        - **Purpose**: Integrity and authenticity verification
+        
+        ### 🔑 Best Practices
+        - Use strong passphrases (12+ characters)
+        - Store passphrase in password manager
+        - Never commit secrets.enc to version control
+        - Backup secrets.enc securely
+        - Rotate signing secrets periodically
+        """)
+    
+    # Hybrid Mode Info
+    st.markdown("---")
+    st.info("""
+    **💡 Hybrid Mode**: You can load secrets at runtime without restarting the app.
+    This allows you to switch between different secret configurations on the fly.
+    """)
 
 # Main App Layout
 def main():
@@ -1256,14 +1496,22 @@ def main():
             - IP-based URLs
             """)
     
-    # Main content
-    col1, col2 = st.columns([1, 2])
+    # Main content with tabs
+    tab1, tab2 = st.tabs(["📧 Email Analysis", "🔐 Security"])
     
-    with col1:
-        render_email_list()
+    with tab1:
+        # Email Analysis Tab
+        col1, col2 = st.columns([1, 2])
+        
+        with col1:
+            render_email_list()
+        
+        with col2:
+            render_email_detail()
     
-    with col2:
-        render_email_detail()
+    with tab2:
+        # Security Tab
+        render_security_tab()
     
     # Auto-refresh trigger
     if st.session_state.auto_refresh_enabled:

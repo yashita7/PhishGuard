@@ -75,3 +75,7 @@ M2_QUICK_REFERENCE.md
 M2_SUMMARY.md
 ENABLING_LIVE_AI.md
 docs/
+
+# M3 Security Module - Encrypted secrets
+secrets.enc
+*.enc
