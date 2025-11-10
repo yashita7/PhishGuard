@@ -1,7 +1,8 @@
 """
 PhishGuard M4 - MongoDB Client Module
-Secure connection handling for MongoDB Atlas
-Production-grade database connectivity
+Secure connection handling for MongoDB (Local & Cloud)
+Production-grade database connectivity with automatic detection
+Supports both local MongoDB and MongoDB Atlas
 """
 
 import os
@@ -64,26 +65,50 @@ def get_mongo_client(mongo_uri: str, force_new: bool = False) -> MongoClient:
     
     # Create new client
     try:
-        logger.info("🔌 Connecting to MongoDB Atlas...")
+        # Detect if using local or cloud MongoDB
+        is_local = mongo_uri.startswith('mongodb://localhost') or mongo_uri.startswith('mongodb://127.0.0.1')
+        
+        if is_local:
+            logger.info("🔌 Connecting to local MongoDB...")
+        else:
+            logger.info("🔌 Connecting to MongoDB Atlas...")
         
         # Connection settings optimized for security and reliability
-        client = MongoClient(
-            mongo_uri,
-            serverSelectionTimeoutMS=5000,  # 5 second timeout
-            connectTimeoutMS=10000,         # 10 second connection timeout
-            socketTimeoutMS=30000,          # 30 second socket timeout
-            maxPoolSize=10,                 # Connection pool size
-            minPoolSize=1,                  # Minimum connections
-            retryWrites=True,               # Retry write operations
-            retryReads=True,                # Retry read operations
-            tls=True,                       # Enforce TLS/SSL
-            tlsAllowInvalidCertificates=False,  # Strict certificate validation
-        )
+        # Adjust TLS settings based on local vs cloud
+        if is_local:
+            # Local MongoDB - no TLS needed
+            client = MongoClient(
+                mongo_uri,
+                serverSelectionTimeoutMS=5000,  # 5 second timeout
+                connectTimeoutMS=10000,         # 10 second connection timeout
+                socketTimeoutMS=30000,          # 30 second socket timeout
+                maxPoolSize=10,                 # Connection pool size
+                minPoolSize=1,                  # Minimum connections
+                retryWrites=True,               # Retry write operations
+                retryReads=True,                # Retry read operations
+            )
+        else:
+            # Cloud MongoDB Atlas - requires TLS
+            client = MongoClient(
+                mongo_uri,
+                serverSelectionTimeoutMS=5000,  # 5 second timeout
+                connectTimeoutMS=10000,         # 10 second connection timeout
+                socketTimeoutMS=30000,          # 30 second socket timeout
+                maxPoolSize=10,                 # Connection pool size
+                minPoolSize=1,                  # Minimum connections
+                retryWrites=True,               # Retry write operations
+                retryReads=True,                # Retry read operations
+                tls=True,                       # Enforce TLS/SSL
+                tlsAllowInvalidCertificates=False,  # Strict certificate validation
+            )
         
         # Verify connection
         client.admin.command('ping')
         
-        logger.info("✅ MongoDB connection established successfully")
+        if is_local:
+            logger.info("✅ Local MongoDB connection established successfully")
+        else:
+            logger.info("✅ MongoDB Atlas connection established successfully")
         
         # Cache the client
         _mongo_client = client
@@ -151,6 +176,8 @@ def test_connection(mongo_uri: str) -> bool:
 # Security notes:
 # - MONGO_URI should always be loaded from encrypted secrets (M3)
 # - Never hardcode credentials or URIs in source code
-# - Use MongoDB Atlas IP allowlisting for additional security
+# - Local MongoDB: Use 'mongodb://localhost:27017' (no authentication by default)
+# - Cloud MongoDB Atlas: Use IP allowlisting and strong passwords
+# - Enable MongoDB Atlas encryption at rest for cloud deployments
+# - For production local MongoDB, enable authentication and TLS
 # - Rotate database passwords regularly
-# - Enable MongoDB Atlas encryption at rest
